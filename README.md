@@ -1,6 +1,7 @@
 # zulip-smtp
 
-An SMTP relay that turns mail into **Zulip direct messages**.
+An SMTP relay that turns mail into **Zulip messages**: direct messages, or posts
+to a channel.
 
 It exists because nearly everything that sends a password-reset email speaks
 SMTP, and nothing speaks Zulip. Keycloak, Grafana, Bareos and friends all have a
@@ -8,15 +9,15 @@ four-field mail config box; none of them is going to grow a Zulip integration.
 So rather than a bridge per service, one address the whole company can point at.
 
 ```
-any app ──SMTP over TLS :465──▶ Traefik ──plain SMTP :1025──▶ zulip-smtp ──HTTPS──▶ Zulip DM
+any app ──SMTP over TLS :465──▶ Traefik ──plain SMTP :1025──▶ zulip-smtp ──HTTPS──▶ Zulip
 ```
 
 ## The posture, stated once
 
 **This service holds no credentials and grants no privilege.**
 
-The caller's Zulip bot email and API key arrive in SMTP `AUTH` and are used for
-exactly one API call. The only thing this process knows is which Zulip server to
+The caller's Zulip bot email and API key arrive in SMTP `AUTH` and are used only
+for the API calls that deliver that mail. The only thing this process knows is which Zulip server to
 talk to — and that is here purely so callers do not have to encode it into an
 address.
 
@@ -47,14 +48,46 @@ Four fields, in whatever mail settings screen the app already has:
 authenticated bot**, so the envelope sender cannot influence how it appears —
 honouring it would only be an invitation to spoof.
 
-Recipients are Zulip users, addressed by the email they use in Zulip. Each
-`RCPT TO` gets its own DM, matching email semantics rather than dropping several
-people into a group conversation.
+Recipients are Zulip users, addressed by the email they use in Zulip, or one
+[channel](#posting-to-a-channel). In a mail to people, each `RCPT TO` gets its
+own DM, matching email semantics rather than dropping several people into a group
+conversation. At most `MAX_RECIPIENTS` people (default 10) per mail.
+
+## Posting to a channel
+
+Address the mail to `<channel>@channel.zulip`:
+
+```
+To: wet%20lab@channel.zulip
+Cc: Ada Lovelace <ada@example.com>
+Subject: Run 42 finished
+```
+
+| Mail | Zulip |
+| -- | -- |
+| `To:` local part, percent-decoded | channel name (`wet%20lab` is `wet lab`) |
+| `Subject:` | topic; `(no subject)` if empty. Zulip shortens long topics |
+| `Cc:` | @-mentions on the first line of the post. **No DM** |
+| body | the message. The subject is not repeated in it |
+| SMTP `AUTH` | the bot that posts |
+
+* **Only `Cc:` pings.** Mention syntax in the body (`@**all**`, `@*group*`) is
+  broken with a zero-width space.
+* A `Cc:` address Zulip does not know is written as plain text: the display name,
+  or the part before the `@`. The same happens if Zulip hides that user's email
+  from the bot.
+* **Name the channel first in the envelope**, as mail clients do with `To:` before
+  `Cc:`. A person named before the channel is checked as a DM recipient, and gets
+  `550` if Zulip does not know them.
+* The channel may be followed by up to `MAX_RECIPIENTS` Cc addresses.
+* **One mail is one post.** Two different channels, or a person in the envelope
+  who is not in `Cc:` (that is, in `To:` or `Bcc:`), gets `554` and nothing is
+  sent.
 
 ## What it does with a message
 
 * Prefers `text/plain`. Falls back to `text/html` converted to text.
-* Subject becomes a bold first line.
+* In a DM, the subject becomes a bold first line.
 * **Links in HTML-only mail are preserved.** A reset mail whose only content is
   `<a href="…token">Reset</a>` would otherwise arrive as the word "Reset" and be
   useless — it looks fine and does nothing. See `htmlToText`.
@@ -71,7 +104,7 @@ silently loses somebody's password reset.
 | Zulip says | Relay returns | |
 | -- | -- | -- |
 | 401 unauthorized | `535` | permanent — the key is wrong |
-| 404 / 400 no such user | `550` | permanent — not a Zulip user here |
+| 404 / 400 no such user or channel | `550` | permanent — Zulip will not take it |
 | 429 or `RATE_LIMIT_HIT` | `451` | **transient — retry** |
 | 5xx, timeout, unreachable | `451` | transient |
 
@@ -80,9 +113,14 @@ Zulip sends 429 today, but a rate limit arriving with some other 4xx must not
 fall through to the permanent `550` branch. Do not sort those cases for
 tidiness — there is a test that will fail if you do.
 
+A channel post that gets `451` has posted nothing that Zulip acknowledged, so
+retrying is safe. (If the connection to Zulip drops after Zulip has stored the
+message, the retry posts it again.) A DM mail to several people is sent one by
+one, so a retry after a partial failure repeats the ones that went out.
+
 ## Logging
 
-Structured JSON: bot, recipient, byte count, result, duration.
+Structured JSON: bot, recipient or channel, byte count, result, duration.
 
 **Never** the subject, the body, or the API key. This carries other people's
 password-reset links; a log line is not the place for them. (The `keycloak-zulip-bridge`

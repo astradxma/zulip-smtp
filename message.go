@@ -26,6 +26,14 @@ func (c *countingReader) Read(p []byte) (int, error) {
 	return n, err
 }
 
+// inbound is what the relay uses of a mail.
+type inbound struct {
+	subject, body string
+	// cc and ccErr matter only to channel posts; DMs ignore the Cc header.
+	cc    []*mail.Address
+	ccErr error
+}
+
 // extractMessage pulls a subject and a plain-text body out of an RFC 5322
 // message, and reports how many bytes it read.
 //
@@ -33,16 +41,17 @@ func (c *countingReader) Read(p []byte) (int, error) {
 // are ignored -- deliberately and visibly, rather than silently: Zulip DMs are
 // not a file transfer channel, and nothing that sends password-reset mail
 // attaches anything.
-func extractMessage(r io.Reader) (subject, body string, n int64, err error) {
+func extractMessage(r io.Reader) (msg inbound, n int64, err error) {
 	cr := &countingReader{r: r}
 
 	mr, err := mail.CreateReader(cr)
 	if err != nil {
 		_, _ = io.Copy(io.Discard, cr) // drain, so the count is honest
-		return "", "", cr.n, err
+		return msg, cr.n, err
 	}
 
-	subject, _ = mr.Header.Subject()
+	msg.subject, _ = mr.Header.Subject()
+	msg.cc, msg.ccErr = mr.Header.AddressList("Cc")
 
 	var plain, htmlBody string
 	for {
@@ -51,7 +60,7 @@ func extractMessage(r io.Reader) (subject, body string, n int64, err error) {
 			break
 		}
 		if perr != nil {
-			return subject, "", cr.n, perr
+			return msg, cr.n, perr
 		}
 
 		inline, ok := part.Header.(*mail.InlineHeader)
@@ -78,9 +87,11 @@ func extractMessage(r io.Reader) (subject, body string, n int64, err error) {
 	}
 
 	if strings.TrimSpace(plain) != "" {
-		return subject, strings.TrimSpace(plain), cr.n, nil
+		msg.body = strings.TrimSpace(plain)
+	} else {
+		msg.body = htmlToText(htmlBody)
 	}
-	return subject, htmlToText(htmlBody), cr.n, nil
+	return msg, cr.n, nil
 }
 
 // formatForZulip renders subject and body as one Zulip message.

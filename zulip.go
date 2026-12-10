@@ -31,7 +31,9 @@ type apiResponse struct {
 	Code   string `json:"code"`
 }
 
-func (c *zulipClient) do(req *http.Request, botEmail, botKey string) error {
+// do performs one API call. If out is not nil, a successful response body is
+// also decoded into it.
+func (c *zulipClient) do(req *http.Request, botEmail, botKey string, out ...any) error {
 	req.SetBasicAuth(botEmail, botKey)
 	req.Header.Set("User-Agent", "zulip-smtp")
 
@@ -48,6 +50,11 @@ func (c *zulipClient) do(req *http.Request, botEmail, botKey string) error {
 	_ = json.Unmarshal(body, &parsed)
 
 	if resp.StatusCode == http.StatusOK && parsed.Result == "success" {
+		for _, v := range out {
+			if err := json.Unmarshal(body, v); err != nil {
+				return &zulipError{status: resp.StatusCode, msg: err.Error()}
+			}
+		}
 		return nil
 	}
 
@@ -90,6 +97,28 @@ func (c *zulipClient) userExists(botEmail, botKey, target string) error {
 	return c.do(req, botEmail, botKey)
 }
 
+type zulipUser struct {
+	FullName string `json:"full_name"`
+	UserID   int64  `json:"user_id"`
+}
+
+func (u zulipUser) mention() string {
+	return fmt.Sprintf("@**%s|%d**", u.FullName, u.UserID)
+}
+
+// lookupUser fetches the name and id needed to mention someone.
+func (c *zulipClient) lookupUser(botEmail, botKey, target string) (zulipUser, error) {
+	var out struct {
+		User zulipUser `json:"user"`
+	}
+	req, err := http.NewRequest(http.MethodGet, c.site+"/api/v1/users/"+url.PathEscape(target), nil)
+	if err != nil {
+		return out.User, &zulipError{msg: err.Error()}
+	}
+	err = c.do(req, botEmail, botKey, &out)
+	return out.User, err
+}
+
 // sendDirectMessage posts one DM, as the authenticated bot.
 func (c *zulipClient) sendDirectMessage(botEmail, botKey, target, content string) error {
 	recipients, err := json.Marshal([]string{target})
@@ -102,6 +131,21 @@ func (c *zulipClient) sendDirectMessage(botEmail, botKey, target, content string
 	form.Set("to", string(recipients))
 	form.Set("content", content)
 
+	return c.sendMessage(botEmail, botKey, target, form)
+}
+
+// sendChannelMessage posts to a channel's topic, as the authenticated bot.
+func (c *zulipClient) sendChannelMessage(botEmail, botKey, channel, topic, content string) error {
+	form := url.Values{}
+	form.Set("type", "stream")
+	form.Set("to", channel)
+	form.Set("topic", topic)
+	form.Set("content", content)
+
+	return c.sendMessage(botEmail, botKey, channel, form)
+}
+
+func (c *zulipClient) sendMessage(botEmail, botKey, target string, form url.Values) error {
 	req, reqErr := http.NewRequest(http.MethodPost,
 		c.site+"/api/v1/messages", strings.NewReader(form.Encode()))
 	if reqErr != nil {

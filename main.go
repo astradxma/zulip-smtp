@@ -1,11 +1,12 @@
-// Command zulip-smtp is an SMTP relay that turns mail into Zulip direct messages.
+// Command zulip-smtp is an SMTP relay that turns mail into Zulip messages: direct
+// messages, or posts to a channel.
 //
 // It exists because almost everything that sends a password-reset email speaks
 // SMTP and nothing speaks Zulip. Keycloak, Grafana, Bareos and friends all have
 // a four-field mail config box; none of them will grow a Zulip integration.
 //
 // ★ It is stateless and holds no credentials. The caller's Zulip bot email and
-// API key arrive in SMTP AUTH and are used for exactly one API call. The only
+// API key arrive in SMTP AUTH and are used only to deliver that mail. The only
 // thing this process knows is which Zulip server to talk to -- and that is here
 // purely so callers do not have to encode it into an address.
 //
@@ -105,6 +106,39 @@ func runHealthCheck(addr string) {
 	os.Exit(0)
 }
 
+func newServer(cfg config) *smtp.Server {
+	srv := smtp.NewServer(&backend{zulip: newZulipClient(cfg.zulipSite), maxPeople: cfg.maxRecipients})
+	srv.Addr = cfg.listenAddr
+	srv.Domain = cfg.smtpDomain
+	srv.ReadTimeout = cfg.readTimeout
+	srv.WriteTimeout = cfg.writeTimeout
+	srv.MaxMessageBytes = cfg.maxMessageBytes
+	if cfg.maxRecipients > 0 {
+		// One more than the people limit, for the channel address. See session.Rcpt.
+		srv.MaxRecipients = cfg.maxRecipients + 1
+	}
+
+	// ⚠️ THIS IS CORRECT HERE. DO NOT "FIX" IT.
+	//
+	// AllowInsecureAuth permits AUTH on a connection this process sees as
+	// plaintext -- which in most deployments would mean handing out everyone's
+	// credentials. It is right here because TLS was terminated one hop earlier,
+	// by Traefik, on :465. Callers get a real Let's Encrypt certificate; only
+	// the Traefik-to-here hop is bare, and it does not leave the host.
+	//
+	// What actually protects that hop: this container publishes NO host port,
+	// so nothing on the LAN or the tailnet can reach :1025. It is reachable from
+	// the `traefik` docker network -- i.e. from other infrastructure containers
+	// on this box, which is the same trust boundary every other routed service
+	// on woodpecker already sits inside.
+	//
+	// So the deployment IS the enforcement. If this ever gains a `ports:` entry,
+	// that stops being true and this line becomes the hole it looks like.
+	srv.AllowInsecureAuth = true
+
+	return srv
+}
+
 func main() {
 	healthcheck := flag.Bool("healthcheck", false, "probe the local health endpoint and exit")
 	showVersion := flag.Bool("version", false, "print the version and exit")
@@ -129,33 +163,7 @@ func main() {
 		os.Exit(1)
 	}
 
-	zc := newZulipClient(cfg.zulipSite)
-
-	srv := smtp.NewServer(&backend{zulip: zc})
-	srv.Addr = cfg.listenAddr
-	srv.Domain = cfg.smtpDomain
-	srv.ReadTimeout = cfg.readTimeout
-	srv.WriteTimeout = cfg.writeTimeout
-	srv.MaxMessageBytes = cfg.maxMessageBytes
-	srv.MaxRecipients = cfg.maxRecipients
-
-	// ⚠️ THIS IS CORRECT HERE. DO NOT "FIX" IT.
-	//
-	// AllowInsecureAuth permits AUTH on a connection this process sees as
-	// plaintext -- which in most deployments would mean handing out everyone's
-	// credentials. It is right here because TLS was terminated one hop earlier,
-	// by Traefik, on :465. Callers get a real Let's Encrypt certificate; only
-	// the Traefik-to-here hop is bare, and it does not leave the host.
-	//
-	// What actually protects that hop: this container publishes NO host port,
-	// so nothing on the LAN or the tailnet can reach :1025. It is reachable from
-	// the `traefik` docker network -- i.e. from other infrastructure containers
-	// on this box, which is the same trust boundary every other routed service
-	// on woodpecker already sits inside.
-	//
-	// So the deployment IS the enforcement. If this ever gains a `ports:` entry,
-	// that stops being true and this line becomes the hole it looks like.
-	srv.AllowInsecureAuth = true
+	srv := newServer(cfg)
 
 	// Liveness only, on its own port. Never routed, never published -- it exists
 	// so `docker compose` and Komodo can tell a wedged process from a live one,

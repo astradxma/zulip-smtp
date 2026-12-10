@@ -32,6 +32,13 @@ func isNoSuchUser(err error) bool {
 	return ze.status == http.StatusNotFound || ze.status == http.StatusBadRequest
 }
 
+// retryableOrAuth reports whether the failure says something about Zulip or the
+// credentials rather than about the thing being asked for.
+func (e *zulipError) retryableOrAuth() bool {
+	return e.status == 0 || e.status >= 500 || e.status == http.StatusUnauthorized ||
+		e.status == http.StatusTooManyRequests || e.code == "RATE_LIMIT_HIT"
+}
+
 // toSMTP maps a Zulip failure onto an SMTP reply.
 //
 // ★ THIS TABLE IS THE RELIABILITY DESIGN, not bookkeeping.
@@ -95,6 +102,31 @@ func errNoSuchRecipient(to string) *smtp.SMTPError {
 		Code:         550,
 		EnhancedCode: smtp.EnhancedCode{5, 1, 1},
 		Message:      fmt.Sprintf("%s is not a Zulip user in this organization", to),
+	}
+}
+
+// errRefused is for a mail whose recipients cannot be delivered as one message.
+func errRefused(why string) *smtp.SMTPError {
+	return &smtp.SMTPError{
+		Code:         554,
+		EnhancedCode: smtp.EnhancedCode{5, 5, 0},
+		Message:      "Nothing was sent: " + why,
+	}
+}
+
+func errTooManyRecipients(max int) *smtp.SMTPError {
+	return &smtp.SMTPError{
+		Code:         452,
+		EnhancedCode: smtp.EnhancedCode{4, 5, 3},
+		Message:      fmt.Sprintf("Maximum limit of %v recipients reached", max),
+	}
+}
+
+func errBadChannel(to string) *smtp.SMTPError {
+	return &smtp.SMTPError{
+		Code:         550,
+		EnhancedCode: smtp.EnhancedCode{5, 1, 3},
+		Message:      fmt.Sprintf("%s is not a valid channel address", to),
 	}
 }
 

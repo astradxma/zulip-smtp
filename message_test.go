@@ -21,15 +21,15 @@ func TestExtractMessagePrefersPlainText(t *testing.T) {
 		"<p>the html one</p>\r\n" +
 		"--BOUND--\r\n"
 
-	subject, body, n, err := extractMessage(strings.NewReader(raw))
+	msg, n, err := extractMessage(strings.NewReader(raw))
 	if err != nil {
 		t.Fatalf("extractMessage: %v", err)
 	}
-	if subject != "Update Your Account" {
-		t.Errorf("subject = %q", subject)
+	if msg.subject != "Update Your Account" {
+		t.Errorf("subject = %q", msg.subject)
 	}
-	if body != "the plain one" {
-		t.Errorf("body = %q, want the plain part", body)
+	if msg.body != "the plain one" {
+		t.Errorf("body = %q, want the plain part", msg.body)
 	}
 	if n == 0 {
 		t.Error("byte count not recorded")
@@ -44,12 +44,12 @@ func TestExtractMessageKeepsLinkFromHTMLOnly(t *testing.T) {
 		"\r\n" +
 		`<p>Click <a href="https://kc.example/token?key=abc123">Reset</a> now.</p>` + "\r\n"
 
-	_, body, _, err := extractMessage(strings.NewReader(raw))
+	msg, _, err := extractMessage(strings.NewReader(raw))
 	if err != nil {
 		t.Fatalf("extractMessage: %v", err)
 	}
-	if !strings.Contains(body, "https://kc.example/token?key=abc123") {
-		t.Errorf("link lost in html conversion: %q", body)
+	if !strings.Contains(msg.body, "https://kc.example/token?key=abc123") {
+		t.Errorf("link lost in html conversion: %q", msg.body)
 	}
 }
 

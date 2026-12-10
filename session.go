@@ -3,6 +3,8 @@ package main
 import (
 	"io"
 	"log/slog"
+	"slices"
+	"strings"
 	"time"
 
 	"github.com/emersion/go-sasl"
@@ -10,22 +12,25 @@ import (
 )
 
 type backend struct {
-	zulip *zulipClient
+	zulip     *zulipClient
+	maxPeople int // MAX_RECIPIENTS; 0 is unlimited
 }
 
 func (b *backend) NewSession(c *smtp.Conn) (smtp.Session, error) {
-	return &session{zulip: b.zulip}, nil
+	return &session{zulip: b.zulip, maxPeople: b.maxPeople}, nil
 }
 
 type session struct {
-	zulip *zulipClient
+	zulip     *zulipClient
+	maxPeople int
 
 	// Set once AUTH succeeds. These are the caller's own Zulip bot credentials;
 	// they live for the length of one connection and are never written anywhere.
 	botEmail string
 	botKey   string
 
-	rcpts []string
+	rcpts    []string // people
+	channels []string // distinct channel names
 }
 
 // AuthMechanisms advertises PLAIN only.
@@ -73,9 +78,34 @@ func (s *session) Mail(from string, opts *smtp.MailOptions) error {
 
 // Rcpt resolves the recipient to a Zulip user so a bad address fails at the
 // step where it belongs, rather than after the whole body has been transferred.
+//
+// Once a channel has been named, a person is a Cc to mention rather than someone
+// to DM, so an unknown address is accepted. That is why the channel must come
+// first in the envelope, as To before Cc does.
 func (s *session) Rcpt(to string, opts *smtp.RcptOptions) error {
 	if s.botEmail == "" {
 		return errAuthRequired
+	}
+
+	channel, isChannel, err := channelName(to)
+	if isChannel {
+		if err != nil {
+			return errBadChannel(to)
+		}
+		if !slices.ContainsFunc(s.channels, func(c string) bool { return strings.EqualFold(c, channel) }) {
+			s.channels = append(s.channels, channel)
+		}
+		return nil
+	}
+
+	// The server's own limit has one extra slot, for a channel beside a full Cc.
+	// People alone are still held to MAX_RECIPIENTS.
+	if s.maxPeople > 0 && len(s.rcpts) >= s.maxPeople {
+		return errTooManyRecipients(s.maxPeople)
+	}
+	if len(s.channels) > 0 {
+		s.rcpts = append(s.rcpts, to)
+		return nil
 	}
 
 	switch err := s.zulip.userExists(s.botEmail, s.botKey, to); {
@@ -106,13 +136,17 @@ func (s *session) Data(r io.Reader) error {
 
 	started := time.Now()
 
-	subject, body, n, err := extractMessage(r)
+	msg, n, err := extractMessage(r)
 	if err != nil {
 		slog.Info("unparseable message", "bot", s.botEmail, "bytes", n, "err", err)
 		return errUnparseable(err)
 	}
 
-	content := formatForZulip(subject, body)
+	if len(s.channels) > 0 {
+		return s.postToChannel(msg, n, started)
+	}
+
+	content := formatForZulip(msg.subject, msg.body)
 
 	// One DM per recipient, matching email semantics: each addressee gets their
 	// own copy rather than being dropped into a group conversation with strangers.
@@ -132,6 +166,6 @@ func (s *session) Data(r io.Reader) error {
 	return nil
 }
 
-func (s *session) Reset() { s.rcpts = nil }
+func (s *session) Reset() { s.rcpts, s.channels = nil, nil }
 
 func (s *session) Logout() error { return nil }
