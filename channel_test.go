@@ -22,6 +22,7 @@ type fakeZulip struct {
 	posts      []url.Values
 	userStatus int // when set, answers lookups of other users
 	postStatus int // when set, answers posts
+	lookups    int
 }
 
 func (f *fakeZulip) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -32,6 +33,7 @@ func (f *fakeZulip) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		io.WriteString(w, `{"result":"error","msg":"nope"}`)
 	}
 	if name, ok := strings.CutPrefix(r.URL.Path, "/api/v1/users/"); ok {
+		f.lookups++
 		switch {
 		case name != "me" && f.userStatus != 0:
 			fail(f.userStatus)

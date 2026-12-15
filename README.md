@@ -80,6 +80,15 @@ Subject: Run 42 finished
   `Cc:`. A person named before the channel is checked as a DM recipient, and gets
   `550` if Zulip does not know them.
 * The channel may be followed by up to `MAX_RECIPIENTS` Cc addresses.
+* **Inline mentions:** `[[mention:ada@x.test]]` in the body becomes
+  `@**Ada Lovelace|7**` at that spot, **if** `ada@x.test` is in `Cc:`. (Not
+  `{{ }}`, which template engines eat.) For anyone else, it is their name if
+  Zulip knows them, else the address, as plain text. Nobody is pinged unless
+  they are in `Cc:`, so text typed into a mail cannot ping people.
+  * A Cc person named inline is still mentioned at the top as well.
+  * A marker that does not parse (`[[mention:oops]]`, no `@`) is left as written.
+  * Markers are looked up at most 10 times per mail for non-Cc addresses.
+  * In a DM there is no Cc, so a marker becomes the bare address.
 * **One mail is one post.** Two different channels, or a person in the envelope
   who is not in `Cc:` (that is, in `To:` or `Bcc:`), gets `554` and nothing is
   sent.
