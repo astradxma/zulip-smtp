@@ -7,6 +7,7 @@ import (
 	"errors"
 	"log/slog"
 	"net/url"
+	"regexp"
 	"strings"
 	"time"
 	"unicode"
@@ -55,10 +56,55 @@ func oneLine(s string) string {
 // zero-width space, so text from the mail cannot ping anyone. Only Cc does.
 var defang = strings.NewReplacer("@*", "@\u200b*", "@_*", "@\u200b_*").Replace
 
+// reInline matches [[mention:<email>]]. The address cannot contain "*", so the
+// marker cannot be (or hide) Zulip mention syntax.
+var reInline = regexp.MustCompile(`\[\[mention:([^\s\[\]<>*@]+@[^\s\[\]<>*@]+)\]\]`)
+
+// inlineMentions replaces each [[mention:<email>]] with whatever resolve says.
+// Anything that does not match the pattern is left exactly as written.
+func inlineMentions(body string, resolve func(email string) string) string {
+	if !strings.Contains(body, "[[mention:") {
+		return body
+	}
+	cache := map[string]string{}
+	return reInline.ReplaceAllStringFunc(body, func(m string) string {
+		email := reInline.FindStringSubmatch(m)[1]
+		key := strings.ToLower(email)
+		if _, ok := cache[key]; !ok {
+			cache[key] = resolve(email)
+		}
+		return cache[key]
+	})
+}
+
+// maxInlineLookups bounds the Zulip lookups one mail can cause for addresses
+// that are not in Cc.
+const maxInlineLookups = 10
+
+// inlineResolver turns a marker into a mention only for someone in Cc. For
+// anyone else it writes the name, or the address if Zulip does not say, which
+// pings nobody: text typed into a mail must not be able to ping people.
+func (s *session) inlineResolver(ccMention map[string]string) func(string) string {
+	lookups := 0
+	return func(email string) string {
+		if m, ok := ccMention[strings.ToLower(email)]; ok {
+			return m
+		}
+		if lookups < maxInlineLookups {
+			lookups++
+			if u, err := s.zulip.lookupUser(s.botEmail, s.botKey, email); err == nil && oneLine(u.FullName) != "" {
+				return defang(oneLine(u.FullName))
+			}
+		}
+		return email
+	}
+}
+
 // channelContent puts the mentions above the body and truncates on a character
-// boundary. Mentions come first, so truncation never removes one.
+// boundary. Mentions come first, so truncation never removes one. The body must
+// already be defanged.
 func channelContent(mentions []string, body string) string {
-	out := defang(body)
+	out := body
 	if len(mentions) > 0 {
 		out = strings.TrimSpace(strings.Join(mentions, " ") + "\n\n" + out)
 	}
@@ -135,17 +181,22 @@ func (s *session) postToChannel(msg inbound, n int64, started time.Time) error {
 	}
 
 	var mentions []string
+	ccMention := map[string]string{}
 	for _, a := range people {
 		m, err := s.mention(a)
 		if err != nil {
 			return err
 		}
 		mentions = append(mentions, m)
+		ccMention[strings.ToLower(a.Address)] = m
 	}
+
+	// Defang first, then resolve: only the mentions we produce survive.
+	body := inlineMentions(defang(msg.body), s.inlineResolver(ccMention))
 
 	channel := s.channels[0]
 	err := s.zulip.sendChannelMessage(s.botEmail, s.botKey,
-		channel, channelTopic(msg.subject), channelContent(mentions, msg.body))
+		channel, channelTopic(msg.subject), channelContent(mentions, body))
 	log := slog.With("bot", s.botEmail, "channel", channel, "bytes", n,
 		"ms", time.Since(started).Milliseconds())
 	if err != nil {

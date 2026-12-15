@@ -146,6 +146,8 @@ func (s *session) Data(r io.Reader) error {
 		return s.postToChannel(msg, n, started)
 	}
 
+	// A DM has no Cc to mention, so a marker becomes the bare address.
+	msg.body = inlineMentions(msg.body, func(email string) string { return email })
 	content := formatForZulip(msg.subject, msg.body)
 
 	// One DM per recipient, matching email semantics: each addressee gets their
